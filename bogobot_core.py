@@ -21,7 +21,7 @@ from utils.callbacks import CallbackRegistry, AsyncCallback, MaybeAwaitableT
 import logging
 from plugins.admin import MEMORY_LOG_HANDLER
 
-TARGET_VIDEO_ID = "DwbZpZxGEA0"
+TARGET_VIDEO_ID = "Cl0JP76OZkM"
 CONSOLE_LOG_FORMAT = '%(asctime_f)s %(levelname_f)s %(name_f)s %(message)s'
 LOG_DATE_FORMAT = '%b %d %H:%M:%S'
 
