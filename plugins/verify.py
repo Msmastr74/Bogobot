@@ -1,3 +1,4 @@
+import io
 import time
 from collections.abc import MutableMapping
 from dataclasses import dataclass
@@ -8,13 +9,15 @@ import discord
 from bogobot_core import BotCore
 from modlog import ModlogAction, message_entity, modlog_writer
 from utils import groups
-from utils.captcha import LABELS, CaptchaChallenge, OcclusionPathCaptchaGenerator, is_expired, verify_answer
+from utils.captcha import Captcha, generate_captcha
 from utils import security_roles
 
 
 VERIFY_COOLDOWN_SECONDS = 60.0
 VERIFY_CAPTCHA_TIMEOUT_SECONDS = 120.0
 VERIFY_BUTTON_CUSTOM_ID = "bogobot:verify"
+VERIFY_CAPTCHA_FILENAME = "verify_captcha.png"
+VERIFY_CAPTCHA_MAX_ATTEMPTS = 1
 
 
 @dataclass
@@ -25,8 +28,12 @@ class VerifyCooldown:
 
 @dataclass
 class VerifyCaptchaSession:
-    challenge: CaptchaChallenge
+    captcha: Captcha
+    created_at: float
     attempts: int = 0
+
+    def is_expired(self) -> bool:
+        return time.monotonic() - self.created_at > VERIFY_CAPTCHA_TIMEOUT_SECONDS
 
 
 class VerifyPanelView(discord.ui.LayoutView):
@@ -35,12 +42,10 @@ class VerifyPanelView(discord.ui.LayoutView):
         *,
         bot: BotCore,
         cooldowns: MutableMapping[int, VerifyCooldown],
-        generator: OcclusionPathCaptchaGenerator,
     ) -> None:
         super().__init__(timeout=None)
         self.bot = bot
         self.cooldowns = cooldowns
-        self.generator = generator
 
         verify_button = discord.ui.Button(
             label="Verify",
@@ -101,16 +106,16 @@ class VerifyPanelView(discord.ui.LayoutView):
             expires_at=now + cooldown_duration,
             duration=cooldown_duration,
         )
-        challenge = self.generator.generate()
+        captcha = generate_captcha()
         captcha_file = discord.File(
-            challenge.image_path,
-            filename=f"verify_captcha_{challenge.challenge_id}.png",
+            io.BytesIO(captcha.image),
+            filename=VERIFY_CAPTCHA_FILENAME,
         )
         await interaction.response.send_message(
             view=VerifyCaptchaView(
                 bot=self.bot,
                 cooldowns=self.cooldowns,
-                session=VerifyCaptchaSession(challenge=challenge),
+                session=VerifyCaptchaSession(captcha=captcha, created_at=now),
             ),
             file=captcha_file,
             ephemeral=True,
@@ -137,36 +142,26 @@ class VerifyCaptchaView(discord.ui.LayoutView):
         self.cooldowns = cooldowns
         self.session = session
 
-        button_rows: list[discord.ui.ActionRow] = []
-        for label in LABELS:
-            if len(button_rows) < 1 or len(button_rows[-1].children) >= 4:
-                button_rows.append(discord.ui.ActionRow())
-            button = discord.ui.Button(
-                label=label,
-                style=discord.ButtonStyle.secondary,
-            )
-            button.callback = self._answer_callback(label)
-            button_rows[-1].add_item(button)
+        enter_button = discord.ui.Button(
+            label="Enter code",
+            style=discord.ButtonStyle.primary,
+        )
+        enter_button.callback = self.open_modal
 
         self.add_item(discord.ui.Container(
             discord.ui.TextDisplay("## Verification Captcha"),
-            discord.ui.TextDisplay(session.challenge.prompt),
-            discord.ui.Separator(),
+            discord.ui.TextDisplay("Type the letters shown in the image."),
             discord.ui.MediaGallery(
                 discord.MediaGalleryItem(
-                    media=f"attachment://verify_captcha_{session.challenge.challenge_id}.png",
+                    media=f"attachment://{VERIFY_CAPTCHA_FILENAME}",
                     description="Verification captcha",
                 )
             ),
-            discord.ui.Separator(),
-            *button_rows,
+            discord.ui.ActionRow(enter_button),
         ))
 
-    def _answer_callback(self, answer: str):
-        async def callback(interaction: discord.Interaction) -> None:
-            await self.answer(interaction, answer)
-
-        return callback
+    async def open_modal(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(VerifyCaptchaModal(self))
 
     async def answer(self, interaction: discord.Interaction, answer: str) -> None:
         member = interaction.user
@@ -200,14 +195,14 @@ class VerifyCaptchaView(discord.ui.LayoutView):
             )
             return
 
-        if is_expired(self.session.challenge):
+        if self.session.is_expired():
             await interaction.response.send_message(
                 "That captcha expired. Please try verification again.",
                 ephemeral=True,
             )
             return
 
-        if self.session.attempts >= self.session.challenge.max_attempts:
+        if self.session.attempts >= VERIFY_CAPTCHA_MAX_ATTEMPTS:
             await interaction.response.send_message(
                 "That captcha has no attempts left. Please try verification again later.",
                 ephemeral=True,
@@ -215,7 +210,7 @@ class VerifyCaptchaView(discord.ui.LayoutView):
             return
 
         self.session.attempts += 1
-        if not verify_answer(self.session.challenge, answer):
+        if not self.session.captcha.check(answer):
             await interaction.response.send_message(
                 "That captcha answer was not correct. Please try verification again after the cooldown.",
                 ephemeral=True,
@@ -247,14 +242,30 @@ class VerifyCaptchaView(discord.ui.LayoutView):
         self.cooldowns.pop(member.id, None)
 
 
+class VerifyCaptchaModal(discord.ui.Modal, title="Verification"):
+    def __init__(self, captcha_view: VerifyCaptchaView) -> None:
+        super().__init__(timeout=VERIFY_CAPTCHA_TIMEOUT_SECONDS)
+        self.captcha_view = captcha_view
+        self.code = discord.ui.TextInput(
+            placeholder="ABCDE",
+            min_length=len(captcha_view.session.captcha.answer),
+            max_length=len(captcha_view.session.captcha.answer),
+        )
+        self.add_item(discord.ui.Label(
+            text="Captcha code",
+            description="Enter the letters from the image.",
+            component=self.code,
+        ))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await self.captcha_view.answer(interaction, self.code.value)
+
+
 async def setup(bot: BotCore) -> None:
     cooldowns: dict[int, VerifyCooldown] = {}
-    generator = OcclusionPathCaptchaGenerator(
-        expires_in_seconds=int(VERIFY_CAPTCHA_TIMEOUT_SECONDS),
-    )
     manage = groups.manage(bot)
     write_verification_create = modlog_writer(ModlogAction("verification.create", "A verification panel was created."))
-    bot.add_view(VerifyPanelView(bot=bot, cooldowns=cooldowns, generator=generator))
+    bot.add_view(VerifyPanelView(bot=bot, cooldowns=cooldowns))
 
     @manage.command(
         name="create_verification",
@@ -314,7 +325,7 @@ async def setup(bot: BotCore) -> None:
         )
         channel = cast('discord.abc.MessageableChannel', interaction.channel)
         message = await channel.send(
-            view=VerifyPanelView(bot=bot, cooldowns=cooldowns, generator=generator),
+            view=VerifyPanelView(bot=bot, cooldowns=cooldowns),
         )
         await write_verification_create(
             interaction,
