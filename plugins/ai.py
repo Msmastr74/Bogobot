@@ -17,7 +17,7 @@ from pydantic import AliasPath, Field, field_validator
 from typing import TYPE_CHECKING, Any, Awaitable, Literal, Optional, Sequence, TypedDict, TypeAlias, Callable, cast
 from modlog import ModlogAction, modlog_writer
 from utils.accounts import GLOBAL_GUILD_ACCOUNT_ID
-from ai.context import ContextRequest, HistoryMessage, PersistentMemory, close_system_tag, open_system_tag
+from ai.context import AIContext, ContextRequest, HistoryMessage, PersistentMemory, close_system_tag, open_system_tag
 from utils.discord import InteractionModal, chunk_text, count_characters, split_text_to_character_limit
 from utils import groups
 from utils.schemas import Schema
@@ -471,8 +471,18 @@ class MessageInteraction(discord.Interaction[discord.Client]):
     def is_expired(self) -> bool:
         return False
 
-def mentioned_message_text(bot: 'BotCore', message: discord.Message) -> str | None:
-    if bot.user is None or bot.user not in message.mentions:
+def triggered_message_text(bot: 'BotCore', context: AIContext, message: discord.Message) -> str | None:
+    if bot.user is None:
+        return None
+    # raw_mentions only parses mentions written in the content, so a reply ping
+    # to some unrelated bot message does not count as an explicit mention.
+    mentioned = bot.user.id in message.raw_mentions
+    replied_to_ai = (
+        message.reference is not None
+        and message.reference.message_id is not None
+        and context.is_ai_message(message.reference.message_id)
+    )
+    if not mentioned and not replied_to_ai:
         return None
 
     return read_text_from_message(message)
@@ -1675,7 +1685,7 @@ async def setup(bot: 'BotCore'):
         if not can_use_ai(bot, message.author, guild_id):
             return
 
-        text = mentioned_message_text(bot, message)
+        text = triggered_message_text(bot, ai_core.context, message)
         if text is None:
             return
         if ai_on_break():
@@ -1716,6 +1726,7 @@ async def setup(bot: 'BotCore'):
                                 allowed_mentions=discord.AllowedMentions.none(),
                                 mention_author=False
                             )
+                            ai_core.context.mark_ai_messages((sent_message.id,))
                             followup_only = True
                             chunks = chunks[1:]
                         for reply in chunks:
@@ -1723,6 +1734,7 @@ async def setup(bot: 'BotCore'):
                                 reply,
                                 allowed_mentions=discord.AllowedMentions.none(),
                             )
+                            ai_core.context.mark_ai_messages((sent_message.id,))
                     if match.after_execution is not None:
                         match.after_execution(sent_message)
                     continue
@@ -1751,6 +1763,7 @@ async def setup(bot: 'BotCore'):
                         defer=False,
                         command=match.command_name,
                     )
+                ai_core.context.mark_ai_messages(output.id for output in output_messages)
                 if len(output_messages) > 0:
                     followup_only = True
                 if match.after_execution is not None:
@@ -1820,6 +1833,8 @@ async def setup(bot: 'BotCore'):
                                 response=True,
                                 allowed_mentions=discord.AllowedMentions.none(),
                             )
+                            if sent_message is not None and sent_message.message is not None:
+                                ai_core.context.mark_ai_messages((sent_message.message.id,))
                     has_responded = has_responded or sent_message is not None
                     if match.after_execution is not None:
                         match.after_execution(sent_message.message if sent_message is not None else None)
@@ -1842,6 +1857,7 @@ async def setup(bot: 'BotCore'):
                         defer=False,
                         command=match.command_name,
                     )
+                ai_core.context.mark_ai_messages(output.id for output in output_messages)
                 has_responded = has_responded or len(output_messages) > 0
                 if match.after_execution is not None:
                     match.after_execution(output_messages[-1] if output_messages else None)

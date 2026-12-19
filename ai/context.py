@@ -5,7 +5,7 @@ import json
 from logging import Logger, getLogger
 import re
 import sqlite3
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Iterable, Literal
 
 import discord
 
@@ -13,6 +13,7 @@ SYSTEM_NAMESPACE = "|system|"
 ASSISTANT_NAMESPACE = "|assistant|"
 DEFAULT_HISTORY_PATH = "ai_history.sqlite3"
 MAX_COMMANDS = 4
+AI_SENT_MESSAGES_LIMIT = 50_000
 DEFAULT_HISTORY_CHAR_BUDGET = 10_000
 ANNOTATED_DISCORD_REFERENCE_RE = re.compile(r"<(@!?|@&|#)([0-9]{15,20}) \"(?:\\.|[^\"\\])*\">")
 USER_MENTION_RE = re.compile(r"<(@!?)([0-9]{15,20})>")
@@ -1025,6 +1026,45 @@ class AIContext:
             "target_message_id": str(meta.target_message_id) if meta.target_message_id is not None else None,
         }
         return json.dumps(all_data)
+
+    def mark_ai_messages(self, message_ids: Iterable[int]) -> None:
+        rows = [(int(message_id),) for message_id in message_ids]
+        if not rows:
+            return
+        with closing(self._history_connection()) as connection:
+            with connection:
+                self._ensure_ai_message_schema(connection)
+                connection.executemany(
+                    "INSERT OR IGNORE INTO ai_sent_messages(message_id) VALUES (?)",
+                    rows,
+                )
+                connection.execute(
+                    """
+                    DELETE FROM ai_sent_messages
+                    WHERE message_id NOT IN (
+                        SELECT message_id FROM ai_sent_messages
+                        ORDER BY message_id DESC
+                        LIMIT ?
+                    )
+                    """,
+                    (AI_SENT_MESSAGES_LIMIT,),
+                )
+
+    def is_ai_message(self, message_id: int) -> bool:
+        with closing(self._history_connection()) as connection:
+            self._ensure_ai_message_schema(connection)
+            row = connection.execute(
+                "SELECT 1 FROM ai_sent_messages WHERE message_id = ?",
+                (int(message_id),),
+            ).fetchone()
+        return row is not None
+
+    def _ensure_ai_message_schema(self, connection: sqlite3.Connection) -> None:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS ai_sent_messages (
+                message_id INTEGER PRIMARY KEY
+            )
+        """)
 
     def _history_connection(self) -> sqlite3.Connection:
         return sqlite3.connect(self.history_path)
