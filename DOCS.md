@@ -17,9 +17,9 @@ User-edited settings:
 - `sync`: Optional one-run force sync for the command tree. The bot also syncs automatically when the local command tree hash changes, then writes this back to false.
 - `debug`: Enable debug logging for Bogobot.
 - `debug_frame_processing`: Enable verbose per-frame stats/sort/OCR timing logs from `Bogobot.Stats`. Defaults to false.
-- `silence_stream`: Suppress Streamlink/FFmpeg subprocess output. Defaults to false, but stream output is also quiet unless `debug` is true.
-- `cookies`: Optional Streamlink HTTP cookies. Use either a list of `name=value` strings or an object whose keys and values are converted to `name=value`. Each entry is passed as `--http-cookie`.
-- `http_headers`: Optional Streamlink HTTP headers. Use either a list of `Name=value` strings or an object whose keys and values are converted to `Name=value`. Each entry is passed as `--http-header`. Useful for `User-Agent` or `Referer`.
+- `silence_stream`: Suppress yt-dlp/FFmpeg subprocess output. Defaults to false, but stream output is also quiet unless `debug` is true.
+- `cookies`: Optional YouTube login cookies for reading the stream, for when YouTube blocks logged-out requests. Use either a list of `name=value` strings or an object whose keys and values are converted to `name=value`. They seed a private cookie jar in `stream_cookies/`, where yt-dlp saves refreshed values; changing this setting creates a new jar.
+- `http_headers`: Optional HTTP headers for yt-dlp's requests. Use either a list of `Name=value` strings or an object whose keys and values are converted to `Name=value`. Each entry is passed as `--add-headers`. Useful for `User-Agent` or `Referer`.
 - `save_ocr_debug`: Enable saving processed OCR crop images in `ocr_debug/`. Defaults to false.
 - `save_live_frame`: Enable writing the latest received stream frame to `live_720p.png`. Defaults to false.
 - `sort_change_threshold`: How much the sort visualization must change before the monitor treats it as a new frame. Defaults to 0.1.

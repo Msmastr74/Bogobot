@@ -14,6 +14,7 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 Write-Host "Installing system binaries..." -ForegroundColor Cyan
 winget install -e --id UB-Mannheim.TesseractOCR --silent
 winget install -e --id Gyan.FFmpeg --silent
+winget install -e --id OpenJS.NodeJS.LTS --silent
 winget install -e --id BytecodeAlliance.Wasmtime --silent
 
 # Force refresh environment variables so Python and newly installed tools are immediately available
@@ -22,7 +23,7 @@ $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";"
 # Install Python libraries
 Write-Host "Installing Python libraries..." -ForegroundColor Cyan
 py -3 -m pip install --upgrade pip
-py -3 -m pip install discord.py openai numpy Pillow aiohttp streamlink opencv-python pyuca pytchat google-api-python-client google-auth google-auth-oauthlib google-auth-httplib2 pydantic python-dotenv
+py -3 -m pip install discord.py openai numpy Pillow aiohttp "yt-dlp[default]" opencv-python pyuca pytchat google-api-python-client google-auth google-auth-oauthlib google-auth-httplib2 pydantic python-dotenv
 pymanager install --refresh
 
 # Verify libtesseract can be loaded by Python's ctypes path
@@ -65,4 +66,4 @@ sys.exit("Could not load libtesseract. Tried: " + "; ".join(errors))
 # Execute the inline Python code
 $pythonCode | py -3
 
-Write-Host "If streamlink, ffmpeg, or tesseract are still not found in this window, please open a fresh PowerShell terminal." -ForegroundColor Yellow
+Write-Host "If node, ffmpeg, or tesseract are still not found in this window, please open a fresh PowerShell terminal." -ForegroundColor Yellow

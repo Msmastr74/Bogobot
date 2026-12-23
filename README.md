@@ -4,8 +4,8 @@ Bogobot is a specialized Discord bot designed for monitoring the [24/7 Bogosort 
 
 ## Prerequisites
 
-Python 3.10+ is required. The dependency scripts install the usual system tools:
-FFmpeg, Streamlink, optional libtesseract/Tesseract OCR support, and the Python packages used by the bot.
+Python 3.11+ is required. The dependency scripts install the usual system tools:
+FFmpeg, yt-dlp, Node.js 22+ (for YouTube's JavaScript challenges), optional libtesseract/Tesseract OCR support, and the Python packages used by the bot.
 Android/Termux is a supported environment.
 
 ## Installation

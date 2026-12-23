@@ -1,13 +1,17 @@
 import io
 import asyncio
+import hashlib
 import inspect
+import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import Future
+from pathlib import Path
 from typing import Callable
 
 import discord.backoff
@@ -15,6 +19,11 @@ from PIL import Image
 
 from utils.logger_pipe import PipeLogger, log_subprocess_pipe
 from utils.type import Coro
+
+COOKIE_DIR = Path(__file__).resolve().parent / "stream_cookies"
+# A client that accepts cookie logins and offers live HLS.
+LOGGED_IN_EXTRACTOR_ARGS = "youtube:player_client=web_safari"
+STALL_TIMEOUT_S = 90
 
 FrameCallback = Callable[[Image.Image], None | Coro[None]]
 
@@ -90,77 +99,144 @@ class StreamHandler:
                 backoff = discord.backoff.ExponentialBackoff(base=self.backoff_base_s)
 
     def _run_once(self) -> None:
-        # Run the streamlink package installed for this interpreter rather than
-        # whatever "streamlink" is first on PATH, which may be an outdated copy.
-        streamlink_cmd = [
-            sys.executable,
-            "-m",
-            "streamlink",
-            self.url,
-            self.quality,
-            "--stdout",
-            "--loglevel",
-            "error" if self.quiet else "info",
-        ]
-        for cookie in self.cookies:
-            streamlink_cmd.extend(["--http-cookie", cookie])
-        for header in self.http_headers:
-            streamlink_cmd.extend(["--http-header", header])
-
-        streamlink = subprocess.Popen(
-            streamlink_cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        if streamlink_logger := log_subprocess_pipe(
-            streamlink.stderr,
-            self.logger,
-            prefix="streamlink",
-            level=logging.WARNING,
-        ):
-            self._stderr_loggers.append(streamlink_logger)
-        if streamlink.stdout is None:
-            raise RuntimeError("streamlink stdout was not piped")
+        source = self._resolve_stream()
+        if source is None or self._stop.is_set():
+            return
+        stream_url, user_agent = source
         ffmpeg = subprocess.Popen(
             [
                 "ffmpeg",
+                "-nostdin",
                 "-hide_banner",
                 "-loglevel", "error" if self.quiet else "info",
+                *(["-user_agent", user_agent] if user_agent else []),
                 "-re",
-                "-i", "pipe:0",
+                "-i", stream_url,
                 "-vf", f"fps={self.fps}",
                 "-f", "image2pipe",
                 "-vcodec", "png",
                 "pipe:1",
             ],
-            stdin=streamlink.stdout,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        if ffmpeg_logger := log_subprocess_pipe(
+        self._procs = [ffmpeg]
+        ffmpeg_logger = log_subprocess_pipe(
             ffmpeg.stderr,
             self.logger,
             prefix="ffmpeg",
             level=logging.DEBUG,
-        ):
+        )
+        if ffmpeg_logger:
             self._stderr_loggers.append(ffmpeg_logger)
-        self._procs = [streamlink, ffmpeg]
-        streamlink.stdout.close()
         if ffmpeg.stdout is None:
             raise RuntimeError("ffmpeg stdout was not piped")
         buf = bytearray()
-        while not self._stop.is_set():
-            chunk = os.read(ffmpeg.stdout.fileno(), 8192)
-            if not chunk:
-                break
-            buf.extend(chunk)
-            for png in self._pop_pngs(buf):
-                img = Image.open(io.BytesIO(png))
-                img.load()
-                self._emit_frame(img)
+        # ffmpeg can keep retrying an expired stream URL without exiting, so
+        # kill it when frames stop; _loop then resolves a fresh URL.
+        watchdog = self._start_watchdog(ffmpeg, "ffmpeg produced no frames")
+        try:
+            while not self._stop.is_set():
+                chunk = os.read(ffmpeg.stdout.fileno(), 8192)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                for png in self._pop_pngs(buf):
+                    watchdog.cancel()
+                    watchdog = self._start_watchdog(ffmpeg, "ffmpeg produced no frames")
+                    img = Image.open(io.BytesIO(png))
+                    img.load()
+                    self._emit_frame(img)
+        finally:
+            watchdog.cancel()
+            # Nothing reads its output anymore, so it could block instead of exiting.
+            if ffmpeg.poll() is None:
+                ffmpeg.kill()
 
-        self._close_pipe_logger(streamlink_logger)
         self._close_pipe_logger(ffmpeg_logger)
+
+    def _resolve_stream(self) -> tuple[str, str | None] | None:
+        """Ask yt-dlp for the stream's URL and the user agent to request it with."""
+        height = re.sub(r"\D", "", self.quality)
+        cmd = [
+            sys.executable, "-m", "yt_dlp",
+            "--ignore-config",
+            "--quiet",
+            "--no-playlist",
+            # Node.js solves YouTube's JavaScript challenges.
+            "--no-js-runtimes", "--js-runtimes", "node",
+            "--format", f"best[height<={height}]/best" if height else self.quality,
+            "--print", "%(.{url,http_headers})j",
+        ]
+        if cookie_file := self._cookie_file():
+            cmd += ["--cookies", str(cookie_file), "--extractor-args", LOGGED_IN_EXTRACTOR_ARGS]
+        for header in self.http_headers:
+            name, _, value = header.partition("=")
+            cmd += ["--add-headers", f"{name}:{value}"]
+
+        ytdlp = subprocess.Popen(
+            [*cmd, self.url],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self._procs = [ytdlp]
+        ytdlp_logger = log_subprocess_pipe(
+            ytdlp.stderr,
+            self.logger,
+            prefix="yt-dlp",
+            level=logging.WARNING,
+        )
+        if ytdlp_logger:
+            self._stderr_loggers.append(ytdlp_logger)
+        if ytdlp.stdout is None:
+            raise RuntimeError("yt-dlp stdout was not piped")
+        watchdog = self._start_watchdog(ytdlp, "yt-dlp did not finish")
+        try:
+            output = ytdlp.stdout.read()
+            returncode = ytdlp.wait()
+        finally:
+            watchdog.cancel()
+            ytdlp.stdout.close()
+        self._close_pipe_logger(ytdlp_logger)
+        if returncode != 0 or not output.strip():
+            return None
+        info = json.loads(output)
+        return info["url"], (info.get("http_headers") or {}).get("User-Agent")
+
+    def _cookie_file(self) -> Path | None:
+        """Return the cookie jar yt-dlp reads and saves refreshed cookies to.
+
+        The jar is created from the configured cookies and named after their hash,
+        so refreshed values persist until different cookies are configured.
+        """
+        if not self.cookies:
+            return None
+        digest = hashlib.sha256("\n".join(self.cookies).encode()).hexdigest()[:16]
+        path = COOKIE_DIR / f"{digest}.txt"
+        if path.exists():
+            return path
+        COOKIE_DIR.mkdir(mode=0o700, exist_ok=True)
+        for old in COOKIE_DIR.glob("*.txt"):
+            old.unlink()
+        expires = int(time.time()) + 365 * 24 * 60 * 60
+        lines = ["# Netscape HTTP Cookie File"]
+        for cookie in self.cookies:
+            name, _, value = cookie.partition("=")
+            lines.append("\t".join((".youtube.com", "TRUE", "/", "TRUE", str(expires), name, value)))
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as file:
+            file.write("\n".join(lines) + "\n")
+        return path
+
+    def _start_watchdog(self, process: subprocess.Popen[bytes], reason: str) -> threading.Timer:
+        def expire() -> None:
+            self.logger.warning(f"{reason} for {STALL_TIMEOUT_S}s; restarting the stream")
+            process.kill()
+
+        timer = threading.Timer(STALL_TIMEOUT_S, expire)
+        timer.daemon = True
+        timer.start()
+        return timer
 
     def _emit_frame(self, img: Image.Image) -> None:
         if self._callback_is_async():

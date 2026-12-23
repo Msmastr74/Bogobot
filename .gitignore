@@ -3,6 +3,7 @@ __pycache__/
 live_720p.png
 ocr_*.png
 local_config.json
+stream_cookies/
 .env
 log_censor.txt
 Modelfile

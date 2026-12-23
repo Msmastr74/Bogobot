@@ -138,8 +138,8 @@ class BotCore(discord.Client):
             quality="720p",
             on_new_frame=self.new_frame,
             fps=float(self.config.get("fps", 1)),
-            cookies=self._streamlink_cookies(),
-            http_headers=self._streamlink_http_headers(),
+            cookies=self._stream_cookies(),
+            http_headers=self._stream_http_headers(),
             quiet=self.config.get(
                 "silence_stream", False) or not self.debug,
             logger=self.logger.getChild("Stream"),
@@ -263,7 +263,7 @@ class BotCore(discord.Client):
         self.callbacks.register('close', callback)
         return callback
 
-    def _streamlink_cookies(self) -> list[str]:
+    def _stream_cookies(self) -> list[str]:
         cookies = self.config.get("cookies")
         if cookies is None:
             return []
@@ -277,7 +277,7 @@ class BotCore(discord.Client):
         self.logger.warning("Ignoring config cookies because it is not a list or object")
         return []
 
-    def _streamlink_http_headers(self) -> list[str]:
+    def _stream_http_headers(self) -> list[str]:
         headers = self.config.get("http_headers")
         if headers is None:
             headers = self.config.get("headers")
