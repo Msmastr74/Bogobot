@@ -4,11 +4,13 @@ import inspect
 import logging
 import os
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import Future
 from typing import Callable
 
+import discord.backoff
 from PIL import Image
 
 from utils.logger_pipe import PipeLogger, log_subprocess_pipe
@@ -30,8 +32,7 @@ class StreamHandler:
         fps: float,
         quiet: bool = False,
         quick_fail_s: float = 120,
-        backoff_min_s: float = 2,
-        backoff_max_s: float = 120,
+        backoff_base_s: int = 2,
         cookies: list[str] | None = None,
         http_headers: list[str] | None = None,
         logger: logging.Logger | None = None,
@@ -43,8 +44,7 @@ class StreamHandler:
         self.fps = fps
         self.quiet = quiet
         self.quick_fail_s = quick_fail_s
-        self.backoff_min_s = backoff_min_s
-        self.backoff_max_s = backoff_max_s
+        self.backoff_base_s = backoff_base_s
         self.cookies = cookies or []
         self.http_headers = http_headers or []
         self.logger = logger or logging.getLogger(__name__)
@@ -72,7 +72,7 @@ class StreamHandler:
         return inspect.iscoroutinefunction(self.on_new_frame)
 
     def _loop(self) -> None:
-        backoff = self.backoff_min_s
+        backoff = discord.backoff.ExponentialBackoff(base=self.backoff_base_s)
         while not self._stop.is_set():
             t0 = time.monotonic()
             try:
@@ -80,15 +80,21 @@ class StreamHandler:
             except Exception:
                 self.logger.warning("Stream failed with error", exc_info=True)
             lifetime = time.monotonic() - t0
-            if lifetime < self.quick_fail_s:
-                self._sleep(backoff)
-                backoff = min(backoff * 2, self.backoff_max_s)
-            else:
-                backoff = self.backoff_min_s
             self._kill_procs()
+            if lifetime < self.quick_fail_s:
+                delay = backoff.delay()
+                self.logger.info(f"Stream restart scheduled in {delay:.1f}s")
+                self._sleep(delay)
+            else:
+                # A long run (e.g. the ~6h manifest expiry) restarts right away.
+                backoff = discord.backoff.ExponentialBackoff(base=self.backoff_base_s)
 
     def _run_once(self) -> None:
+        # Run the streamlink package installed for this interpreter rather than
+        # whatever "streamlink" is first on PATH, which may be an outdated copy.
         streamlink_cmd = [
+            sys.executable,
+            "-m",
             "streamlink",
             self.url,
             self.quality,

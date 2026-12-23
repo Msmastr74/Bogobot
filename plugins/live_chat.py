@@ -161,8 +161,21 @@ async def setup(bot: BotCore):
 
             return None
     
+    def go_idle() -> None:
+        global backoff, next_retry_at
+
+        if chat is not None:
+            log.info("No live chat monitors; disconnecting pytchat.")
+        terminate_chat()
+        backoff = discord.backoff.ExponentialBackoff(base=2)
+        next_retry_at = 0.0
+
     @tasks.loop(seconds=5)
     async def update_chat_monitor():
+        # Only talk to YouTube while at least one monitor message exists.
+        if not await chat_monitor.tracker.items():
+            go_idle()
+            return
         payload = await build_payload()
         if payload is not None:
             await chat_monitor.update(payload)
@@ -182,11 +195,6 @@ async def setup(bot: BotCore):
 
     @bot.init_callback
     async def init():
-        try:
-            create_chat()
-        except Exception as e:
-            log.warning(f"Initial pytchat connection failed: {repr(e)}")
-            schedule_retry()
         await chat_monitor.initialize()
         update_chat_monitor.start()
     

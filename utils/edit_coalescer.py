@@ -9,6 +9,21 @@ from logging import Logger
 # Maximum number of seconds to wait based on message send duration
 # This solution adapts to the hidden rate limiting handling behind the scenes of discord.py
 ADAPTIVE_MAX_DELAY_SECONDS = 10
+# Discord's sustained message edit rate is about one edit per 2 seconds per
+# channel, so edits to all messages in a channel share this spacing.
+MIN_CHANNEL_EDIT_INTERVAL_SECONDS = 2.0
+
+
+class ChannelEditPacer:
+    def __init__(self, interval: float = MIN_CHANNEL_EDIT_INTERVAL_SECONDS):
+        self.interval = interval
+        self._next_slot: dict[int, float] = {}
+
+    def reserve(self, channel_id: int, now: float) -> float:
+        """Reserve the channel's next edit slot and return how long to wait for it."""
+        slot = max(now, self._next_slot.get(channel_id, now))
+        self._next_slot[channel_id] = slot + self.interval
+        return slot - now
 
 @dataclass(slots=True)
 class PendingEdit:
@@ -21,10 +36,12 @@ class MessageEditCoalescer:
         self,
         message: discord.PartialMessage,
         *,
-        logger: Logger | None = None
+        logger: Logger | None = None,
+        pacer: ChannelEditPacer | None = None,
     ):
         self.message = message
         self.logger = logger
+        self.pacer = pacer or ChannelEditPacer()
         self._pending: PendingEdit | None = None
         self._changed = asyncio.Event()
         self._worker_task: asyncio.Task[None] | None = None
@@ -73,6 +90,13 @@ class MessageEditCoalescer:
             await self._changed.wait()
             self._changed.clear()
             while self._pending is not None and not self._closed:
+                # Wait for the channel's slot before taking the pending edit,
+                # so edits queued meanwhile are coalesced into the latest one.
+                wait = self.pacer.reserve(self.message.channel.id, loop.time())
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                if self._pending is None or self._closed:
+                    break
                 pending = self._pending
                 self._pending = None
                 edit_start_time = loop.time()
@@ -106,6 +130,7 @@ class EditCoalescer:
     ):
         self.logger = logger
         self._coalescers: dict[int, MessageEditCoalescer] = {}
+        self._pacer = ChannelEditPacer()
 
     def register(
         self,
@@ -116,7 +141,8 @@ class EditCoalescer:
             return coalescer
         coalescer = MessageEditCoalescer(
             message,
-            logger=self.logger
+            logger=self.logger,
+            pacer=self._pacer,
         )
         self._coalescers[message.id] = coalescer
         return coalescer
