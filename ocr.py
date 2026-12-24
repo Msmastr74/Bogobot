@@ -62,8 +62,17 @@ OcrTask = tuple[concurrent.futures.Future[OcrTaskResult], Image.Image, str, int,
 
 TESSDATA_FAST_URL = "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/eng.traineddata"
 TESSERACT_LANGUAGE = "eng_fast"
+OEM_DEFAULT = 3
 RIL_WORD = 3
 RIL_SYMBOL = 4
+
+# The dictionaries prefer some readings over others, which is wrong for numbers.
+INIT_VARIABLES = {
+    "load_system_dawg": "0",
+    "load_freq_dawg": "0",
+    "load_punc_dawg": "0",
+    "load_number_dawg": "0",
+}
 
 os.environ["OMP_THREAD_LIMIT"] = "1"
 os.environ["OMP_NUM_THREADS"] = "1"
@@ -273,10 +282,22 @@ class LibTesseractOCR:
         if not api:
             raise RuntimeError("Could not create Tesseract API")
 
-        rc = self._lib.TessBaseAPIInit3(
+        # Tesseract only reads these while initializing. TessBaseAPISetVariable
+        # reports success for them afterwards, but has no effect.
+        count = len(INIT_VARIABLES)
+        names = (ctypes.c_char_p * count)(*(name.encode() for name in INIT_VARIABLES))
+        values = (ctypes.c_char_p * count)(*(value.encode() for value in INIT_VARIABLES.values()))
+        rc = self._lib.TessBaseAPIInit4(
             api,
             self.tessdata_path.encode(),
             self.language.encode(),
+            OEM_DEFAULT,
+            None,
+            0,
+            names,
+            values,
+            count,
+            0,
         )
         if rc != 0:
             self._lib.TessBaseAPIDelete(api)
@@ -285,10 +306,6 @@ class LibTesseractOCR:
                 f"from {self.tessdata_path}"
             )
 
-        self._set_variable(api, "load_system_dawg", "0")
-        self._set_variable(api, "load_freq_dawg", "0")
-        self._set_variable(api, "load_punc_dawg", "0")
-        self._set_variable(api, "load_number_dawg", "0")
         self._set_variable(api, "invert_threshold", "0.0")
         return api
 
@@ -426,12 +443,19 @@ class LibTesseractOCR:
         self._lib.TessBaseAPIDelete.argtypes = [ctypes.c_void_p]
         self._lib.TessBaseAPIDelete.restype = None
 
-        self._lib.TessBaseAPIInit3.argtypes = [
+        self._lib.TessBaseAPIInit4.argtypes = [
             ctypes.c_void_p,
             ctypes.c_char_p,
             ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_char_p),
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_char_p),
+            ctypes.POINTER(ctypes.c_char_p),
+            ctypes.c_size_t,
+            ctypes.c_int,
         ]
-        self._lib.TessBaseAPIInit3.restype = ctypes.c_int
+        self._lib.TessBaseAPIInit4.restype = ctypes.c_int
 
         self._lib.TessBaseAPISetVariable.argtypes = [
             ctypes.c_void_p,
