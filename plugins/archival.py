@@ -17,6 +17,12 @@ from PIL import Image
 
 from bogobot_core import BotCore
 from utils import groups
+from utils.monitor_archive import (
+    MONITOR_ARCHIVE_VERSION,
+    SUPPORTED_MONITOR_ARCHIVE_VERSIONS,
+    format_record,
+    parse_record,
+)
 from utils.pagination import PageSection, PaginatedView, SectionRead
 from ai import AIParam, action
 from utils.video_archival import ScanProgress, VideoArchiveFrame, VideoArchiver, VideoScanMatch, VideoScanResult
@@ -430,6 +436,7 @@ async def setup(bot: BotCore):
         tune=video_setting("tune", "animation"),
         keyint=int(video_setting("keyint", 60)),
         final_format=str(video_setting("final_format", "mkv")),
+        monitor_path=archive_path,
         logger=bot.logger.getChild("VideoArchive"),
     )
 
@@ -609,7 +616,7 @@ async def setup(bot: BotCore):
             if stripped.startswith("{"):
                 try:
                     header = json.loads(stripped)
-                    if int(header.get("version", 0)) != 1:
+                    if int(header.get("version", 0)) not in SUPPORTED_MONITOR_ARCHIVE_VERSIONS:
                         current_time = None
                     else:
                         current_time = float(header["base_epoch_time"])
@@ -637,9 +644,7 @@ async def setup(bot: BotCore):
                     continue
 
                 try:
-                    raw_dt, raw_value = token.split(",", 1)
-                    dt_centiseconds = int(raw_dt)
-                    value = int(raw_value)
+                    dt_centiseconds, value, _ = parse_record(token)
                 except ValueError:
                     continue
 
@@ -792,7 +797,7 @@ async def setup(bot: BotCore):
         prefix = "\n" if archive_needs_separator() else ""
         return prefix + json.dumps(
             {
-                "version": 1,
+                "version": MONITOR_ARCHIVE_VERSION,
                 "base_epoch_time": base_epoch_time,
                 "section_count": bot.SORT_SECTION_COUNT,
             },
@@ -950,7 +955,11 @@ async def setup(bot: BotCore):
             dt_centiseconds = event_elapsed_centiseconds - chunk_elapsed_centiseconds
             chunk_elapsed_centiseconds = event_elapsed_centiseconds
             last_event_time = timestamp
-            pending_parts.append(f"{dt_centiseconds},{value};")
+            pending_parts.append(format_record(
+                dt_centiseconds,
+                value,
+                [section_value for _, section_value in new_values],
+            ))
             chunk_event_count += 1
 
     class ArchiveView(PaginatedView[ArchiveState]):
@@ -1234,6 +1243,8 @@ async def setup(bot: BotCore):
             )
             return
         await bot.discord.defer()
+        # Recent footage can only be aligned once its values are in the file.
+        await flush_pending()
 
         timestamp_seconds = int(timestamp)
         with tempfile.TemporaryDirectory(prefix="bogobot_archive_frame_") as temp_dir:
@@ -1357,6 +1368,7 @@ async def setup(bot: BotCore):
             )
             return
 
+        await flush_pending()
         requested_start_timestamp, requested_end_timestamp = resolved_window
         scan_ranges = video_archiver.recorded_ranges_for_interval(
             requested_start_timestamp,

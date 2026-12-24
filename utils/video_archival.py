@@ -2,7 +2,7 @@ import contextlib
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 import heapq
 import math
@@ -12,6 +12,7 @@ from pathlib import Path
 import queue
 import re
 import subprocess
+import sys
 import threading
 import time
 
@@ -21,6 +22,16 @@ from PIL import Image
 from cv2.typing import MatLike
 
 from utils.logger_pipe import PipeLogger, log_subprocess_pipe
+from utils.video_alignment import (
+    MAX_OFFSET_SECONDS,
+    MIN_OFFSET_SECONDS,
+    VideoAlignment,
+    align_video,
+    alignment_path,
+    continuous_timeline,
+    load_alignment,
+    read_frame_index,
+)
 
 
 SCAN_MAX_THREAD_CAP = 8
@@ -37,11 +48,15 @@ SCAN_LOCATOR_SIZE = 60
 SCAN_SHORT_WINDOW_SECONDS = 30 * 60
 SCAN_SHORT_WINDOW_LOCATOR_INTERVAL_SECONDS = 5.0
 SCAN_LOCATOR_SCALE_EVALUATIONS = 2
-SCAN_FRAME_STREAM_PREROLL_SECONDS = 180.0
 SCAN_BATCH_SIZE = 64
 SCAN_RESULT_LIMIT = 8
 SCAN_MAX_CANDIDATES = 4
 FRAME_TIMELINE_CACHE_SIZE = 4
+# A frame that waited longer than this for a recording to start is dropped, because the
+# recording labels frames by the time they are written.
+MAX_START_FRAME_AGE_SECONDS = 2.0
+# How much of an unfinished recording around a request is aligned.
+LIVE_ALIGNMENT_MARGIN_SECONDS = 15 * 60.0
 FrameTimeline = NDArray[np.float64]
 FrameIndices = NDArray[np.int64]
 
@@ -333,18 +348,14 @@ class _PreparedScanRange:
     archive_start_timestamp: float
     start_timestamp: float
     end_timestamp: float
-    decode_start_timestamp: float | None = None
+    # Aligned frame times, relative to archive_start_timestamp.
     timeline_pts: FrameTimeline = field(default_factory=lambda: np.array([], dtype=np.float64))
+    # The same frames on the video file's own clock.
+    media_pts: FrameTimeline = field(default_factory=lambda: np.array([], dtype=np.float64))
 
     @property
     def start_seconds(self) -> float:
         return self.start_timestamp - self.archive_start_timestamp
-
-    @property
-    def decode_start_seconds(self) -> float | None:
-        if self.decode_start_timestamp is None:
-            return None
-        return self.decode_start_timestamp - self.archive_start_timestamp
 
     @property
     def duration_seconds(self) -> float:
@@ -672,29 +683,6 @@ class VideoScanner:
             selected.append(index)
         return np.asarray(selected, dtype=np.int64)
 
-    def _seek_plan(
-        self,
-        start_seconds: float,
-        duration_seconds: float | None,
-        *,
-        decode_start_seconds: float | None = None,
-    ) -> tuple[float, float, float | None]:
-        if decode_start_seconds is None:
-            preroll_seconds = min(
-                max(0.0, SCAN_FRAME_STREAM_PREROLL_SECONDS),
-                max(0.0, start_seconds),
-            )
-            seek_seconds = max(0.0, start_seconds - preroll_seconds)
-        else:
-            seek_seconds = max(0.0, min(start_seconds, decode_start_seconds))
-        decode_start_seconds = max(0.0, start_seconds - seek_seconds)
-        decode_duration_seconds = (
-            None
-            if duration_seconds is None else
-            decode_start_seconds + max(0.0, duration_seconds)
-        )
-        return seek_seconds, decode_start_seconds, decode_duration_seconds
-
     def _candidate_source(self, image: Image.Image) -> MatLike | None:
         import numpy as np
 
@@ -818,7 +806,7 @@ class VideoScanner:
                 self._frames_command(
                     scan_range.video_path,
                     selected_frame_indices=selected_frame_indices,
-                    input_duration_seconds=float(scan_range.timeline_pts[int(selected_frame_indices[-1])]) + 1.0,
+                    input_duration_seconds=float(scan_range.media_pts[int(selected_frame_indices[-1])]) + 1.0,
                 ),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -1273,9 +1261,11 @@ class VideoArchiver:
         keyint: int = 60,
         final_format: str = "mkv",
         queue_size: int = 2,
+        monitor_path: Path | None = None,
         logger: logging.Logger | None = None,
     ):
         self.directory = directory
+        self.monitor_path = monitor_path
         self.width = max(1, int(width))
         self.height = max(1, int(height))
         self.crf = max(0, int(crf))
@@ -1296,6 +1286,11 @@ class VideoArchiver:
         self._stdout_file = None
         self._current_path: Path | None = None
         self._current_day: str | None = None
+        self._prepared_day: str | None = None
+        self._finalize_lock = threading.Lock()
+        self._finalize_thread: threading.Thread | None = None
+        self._align_lock = threading.Lock()
+        self._align_process: subprocess.Popen[bytes] | None = None
         self._recorded_frames = 0
         self._dropped_frames = 0
         self._last_frame_at: float | None = None
@@ -1318,14 +1313,14 @@ class VideoArchiver:
                     daemon=True,
                 )
                 self._worker.start()
-        self.finalize_old_recordings()
+        self._finalize_in_background()
 
     def stop(self) -> None:
         with self._lock:
             self._enabled = False
         self._clear_queue()
         self._stop_process()
-        self.finalize_old_recordings()
+        self._finalize_in_background()
 
     def close(self) -> None:
         with self._lock:
@@ -1338,7 +1333,12 @@ class VideoArchiver:
         if self._worker is not None:
             self._worker.join(timeout=5)
         self._stop_process()
-        self.finalize_old_recordings()
+        # Unfinished work is picked up again on the next start.
+        align_process = self._align_process
+        if align_process is not None:
+            align_process.terminate()
+        if self._finalize_thread is not None:
+            self._finalize_thread.join(timeout=5)
 
     def record_frame(self, image: Image.Image, timestamp: float | None = None) -> bool:
         with self._lock:
@@ -1370,15 +1370,24 @@ class VideoArchiver:
         video_path = self.video_path_for_day(day)
         if not video_path.exists():
             return None
-        start_timestamp = self._read_start_timestamp(day)
-        if start_timestamp is None:
-            start_timestamp = self._read_metadata_start_timestamp(video_path)
+        start_timestamp = self.start_timestamp_for_day(day)
         if start_timestamp is None:
             return None
         duration = self._video_duration(video_path)
         if duration is None:
             return None
-        return start_timestamp, start_timestamp + duration
+        ends = np.array([0.0, duration], dtype=np.float64)
+        alignment = load_alignment(alignment_path(self.directory, day))
+        if alignment is not None:
+            ends += alignment.offsets_for(ends)
+        return start_timestamp + float(ends[0]), start_timestamp + float(ends[1])
+
+    def start_timestamp_for_day(self, day: str) -> float | None:
+        """Return the video file's own label for its first frame."""
+        start_timestamp = self._read_start_timestamp(day)
+        if start_timestamp is not None:
+            return start_timestamp
+        return self._read_metadata_start_timestamp(self.video_path_for_day(day))
 
     def recorded_ranges_for_interval(
         self,
@@ -1402,6 +1411,13 @@ class VideoArchiver:
         return ranges
 
     def _days_in_interval(self, start_timestamp: float, end_timestamp: float) -> Iterator[str]:
+        """Yield the days whose files can hold frames from an interval.
+
+        Files are split at midnight by their own labels, so after alignment the first
+        minutes of a day can be in the previous file, or the last ones in the next.
+        """
+        start_timestamp -= MAX_OFFSET_SECONDS
+        end_timestamp -= MIN_OFFSET_SECONDS
         start_day = datetime.fromtimestamp(start_timestamp).replace(
             hour=0,
             minute=0,
@@ -1438,15 +1454,120 @@ class VideoArchiver:
         return self.directory / f"{day}.ts"
 
     def finalize_old_recordings(self) -> None:
-        self.directory.mkdir(parents=True, exist_ok=True)
-        today = datetime.now().strftime("%Y-%m-%d")
-        current_path = self._current_path
-        for path in sorted(self.directory.glob("*.ts")):
-            if path == current_path:
-                continue
-            if path.stem == today:
-                continue
-            self.finalize_recording(path)
+        with self._finalize_lock:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            today = datetime.now().strftime("%Y-%m-%d")
+            for path in sorted(self.directory.glob("*.ts")):
+                if path == self._current_path or path.stem == today:
+                    continue
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", path.stem):
+                    continue
+                self.finalize_recording(path)
+
+    def _finalize_in_background(self) -> None:
+        def run() -> None:
+            try:
+                self.finalize_old_recordings()
+                self._align_unprocessed_days()
+            except Exception:
+                self.logger.exception("Could not process old video archives")
+
+        self._finalize_thread = threading.Thread(
+            target=run,
+            name="BogobotVideoArchiveFinalize",
+            daemon=True,
+        )
+        self._finalize_thread.start()
+
+    def _align_unprocessed_days(self) -> None:
+        """Align every finished day that has no saved result yet.
+
+        This runs in its own process so that it cannot slow down the bot. Results are saved
+        day by day, so an interrupted run continues where it stopped.
+        """
+        if self.monitor_path is None:
+            return
+        with self._align_lock:
+            with self._lock:
+                if self._closed:
+                    return
+                process = subprocess.Popen(
+                    [
+                        sys.executable, "-m", "utils.video_alignment",
+                        str(self.directory.resolve()),
+                        str(self.monitor_path.resolve()),
+                        "--write",
+                        "--jobs", "1",
+                        "--width", str(self.width),
+                        "--height", str(self.height),
+                        "--format", self.final_format,
+                    ],
+                    cwd=Path(__file__).resolve().parent.parent,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                )
+                self._align_process = process
+            with process:
+                assert process.stdout is not None
+                for line in process.stdout:
+                    self.logger.info(f"Video alignment: {line.decode(errors='replace').rstrip()}")
+            self._align_process = None
+            if process.returncode != 0 and not self._closed:
+                self.logger.warning(f"Video alignment stopped with exit code {process.returncode}")
+
+    def _alignment_for_request(
+        self,
+        day: str,
+        start_timestamp: float,
+        interval: tuple[float, float],
+    ) -> VideoAlignment | None:
+        """Return the saved alignment, or align the requested part of today's file."""
+        alignment = load_alignment(alignment_path(self.directory, day))
+        if alignment is not None:
+            return alignment
+        video_path = self.video_path_for_day(day)
+        if self.monitor_path is None or video_path.suffix != ".ts":
+            return None
+        try:
+            return align_video(
+                video_path,
+                start_timestamp,
+                self.monitor_path,
+                width=self.width,
+                height=self.height,
+                interval=(
+                    interval[0] - start_timestamp - LIVE_ALIGNMENT_MARGIN_SECONDS,
+                    interval[1] - start_timestamp + LIVE_ALIGNMENT_MARGIN_SECONDS,
+                ),
+            )
+        except (OSError, RuntimeError) as e:
+            self.logger.warning(f"Could not align video archive {day}: {e}")
+            return None
+
+    def _aligned_range(self, day: str, interval: tuple[float, float]) -> _PreparedScanRange | None:
+        """Describe a whole day file with its frame times aligned to the monitor archive."""
+        video_path = self.video_path_for_day(day)
+        start_timestamp = self.start_timestamp_for_day(day)
+        if start_timestamp is None or not video_path.exists():
+            return None
+        media_pts = self._cached_frame_timeline_pts(video_path)
+        if media_pts.size == 0:
+            return None
+        timeline_pts = media_pts
+        alignment = self._alignment_for_request(day, start_timestamp, interval)
+        if alignment is not None:
+            # Where the offset drops, two stretches overlap; keep the times in order.
+            timeline_pts = np.maximum.accumulate(media_pts + alignment.offsets_for(media_pts))
+        return _PreparedScanRange(
+            day=day,
+            video_path=video_path,
+            archive_start_timestamp=start_timestamp,
+            start_timestamp=start_timestamp + float(timeline_pts[0]),
+            end_timestamp=start_timestamp + float(timeline_pts[-1]),
+            timeline_pts=timeline_pts,
+            media_pts=media_pts,
+        )
 
     def finalize_recording(self, ts_path: Path) -> Path | None:
         if self.final_format == "ts" or ts_path.suffix != ".ts" or not ts_path.exists():
@@ -1489,65 +1610,6 @@ class VideoArchiver:
         self.logger.info(f"Finalized video archive {final_path}")
         return final_path
 
-    def extract_frame(
-        self,
-        timestamp: float,
-        output_path: Path,
-        *,
-        quality: int = 2,
-    ) -> bool:
-        video_path = self.video_path_for_timestamp(timestamp)
-        if not video_path.exists():
-            return False
-
-        day = datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d")
-        start_timestamp = self._read_start_timestamp(day)
-        if start_timestamp is None:
-            start_timestamp = self._read_metadata_start_timestamp(video_path)
-        if start_timestamp is None:
-            start_timestamp = datetime.fromtimestamp(timestamp).replace(
-                hour=0,
-                minute=0,
-                second=0,
-                microsecond=0,
-            ).timestamp()
-        relative_seconds = max(0.0, float(timestamp) - start_timestamp)
-        decode_start_timestamp = self._decode_start_timestamp_for_target(
-            video_path,
-            start_timestamp,
-            float(timestamp),
-        )
-        decode_start_seconds = (
-            None
-            if decode_start_timestamp is None else
-            max(0.0, decode_start_timestamp - start_timestamp)
-        )
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-
-        with contextlib.suppress(OSError):
-            output_path.unlink()
-        command = self._extract_frame_command(
-            video_path,
-            output_path,
-            relative_seconds,
-            quality,
-            decode_start_seconds=decode_start_seconds,
-        )
-        result = subprocess.run(
-            command,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        if result.returncode == 0 and output_path.exists():
-            return True
-
-        stderr = result.stderr.decode(errors="replace").strip()
-        if stderr:
-            self.logger.warning(f"Could not extract video archive frame: {stderr}")
-        else:
-            self.logger.warning("Could not extract video archive frame: no frame was written")
-        return False
-
     def scan_for_image_interval(
         self,
         image: Image.Image,
@@ -1583,36 +1645,34 @@ class VideoArchiver:
         before = max(0, int(before))
         after = max(0, int(after))
         target_timestamp = float(timestamp)
-        day = datetime.fromtimestamp(target_timestamp).strftime("%Y-%m-%d")
-        video_path = self.video_path_for_day(day)
-        if not video_path.exists():
+        candidates = [
+            candidate
+            for day in self._days_in_interval(target_timestamp, target_timestamp)
+            if (candidate := self._aligned_range(day, (target_timestamp, target_timestamp))) is not None
+        ]
+        if not candidates:
             return ()
-
-        bounds = self.recorded_bounds_for_day(day)
-        if bounds is None:
-            return ()
-        archive_start_timestamp, _archive_end_timestamp = bounds
-        timeline_pts = self._cached_frame_timeline_pts(video_path)
-        if timeline_pts.size == 0:
-            return ()
-
-        target_relative_seconds = max(0.0, target_timestamp - archive_start_timestamp)
+        # Zero when the file covers the target, otherwise the distance to it.
+        archive_range = min(
+            candidates,
+            key=lambda candidate: max(
+                0.0,
+                candidate.start_timestamp - target_timestamp,
+                target_timestamp - candidate.end_timestamp,
+            ),
+        )
+        timeline_pts = archive_range.timeline_pts
+        target_relative_seconds = target_timestamp - archive_range.archive_start_timestamp
         target_frame_index = max(
             0,
             int(np.searchsorted(timeline_pts, target_relative_seconds, side="right")) - 1,
         )
         start_frame_index = max(0, target_frame_index - before)
         end_frame_index = min(len(timeline_pts) - 1, target_frame_index + after + 1)
-        decode_frame_index = max(0, start_frame_index - self.keyint * 2)
-
-        scan_range = _PreparedScanRange(
-            day=day,
-            video_path=video_path,
-            archive_start_timestamp=archive_start_timestamp,
-            start_timestamp=archive_start_timestamp + float(timeline_pts[start_frame_index]),
-            end_timestamp=archive_start_timestamp + float(timeline_pts[end_frame_index]) + 0.001,
-            decode_start_timestamp=archive_start_timestamp + float(timeline_pts[decode_frame_index]),
-            timeline_pts=timeline_pts,
+        scan_range = replace(
+            archive_range,
+            start_timestamp=archive_range.archive_start_timestamp + float(timeline_pts[start_frame_index]),
+            end_timestamp=archive_range.archive_start_timestamp + float(timeline_pts[end_frame_index]) + 0.001,
         )
         return VideoScanner(
             width=self.width,
@@ -1631,47 +1691,19 @@ class VideoArchiver:
         end_timestamp: float,
     ) -> list[_PreparedScanRange]:
         ranges: list[_PreparedScanRange] = []
-        for archive_range in self.recorded_ranges_for_interval(start_timestamp, end_timestamp):
-            video_path = self.video_path_for_day(archive_range.day)
-            bounds = self.recorded_bounds_for_day(archive_range.day)
-            if bounds is None:
+        for day in self._days_in_interval(start_timestamp, end_timestamp):
+            archive_range = self._aligned_range(day, (start_timestamp, end_timestamp))
+            if archive_range is None:
                 continue
-            timeline_pts = self._cached_frame_timeline_pts(video_path)
-            if timeline_pts.size == 0:
-                continue
-            decode_start_timestamp = self._decode_start_timestamp_for_target(
-                video_path,
-                bounds[0],
-                archive_range.start_timestamp,
-            )
-            ranges.append(_PreparedScanRange(
-                day=archive_range.day,
-                video_path=video_path,
-                archive_start_timestamp=bounds[0],
-                start_timestamp=archive_range.start_timestamp,
-                end_timestamp=archive_range.end_timestamp,
-                decode_start_timestamp=decode_start_timestamp,
-                timeline_pts=timeline_pts,
-            ))
+            range_start_timestamp = max(float(start_timestamp), archive_range.start_timestamp)
+            range_end_timestamp = min(float(end_timestamp), archive_range.end_timestamp)
+            if range_end_timestamp > range_start_timestamp:
+                ranges.append(replace(
+                    archive_range,
+                    start_timestamp=range_start_timestamp,
+                    end_timestamp=range_end_timestamp,
+                ))
         return ranges
-
-    def _decode_start_timestamp_for_target(
-        self,
-        video_path: Path,
-        archive_start_timestamp: float,
-        target_timestamp: float,
-    ) -> float | None:
-        timeline_pts = self._cached_frame_timeline_pts(video_path)
-        if timeline_pts.size == 0:
-            return None
-
-        target_relative_seconds = max(0.0, target_timestamp - archive_start_timestamp)
-        target_frame_index = max(
-            0,
-            int(np.searchsorted(timeline_pts, target_relative_seconds, side="right")) - 1,
-        )
-        decode_frame_index = max(0, target_frame_index - self.keyint * 2)
-        return archive_start_timestamp + float(timeline_pts[decode_frame_index])
 
     def _cached_frame_timeline_pts(self, video_path: Path) -> FrameTimeline:
         try:
@@ -1693,39 +1725,6 @@ class VideoArchiver:
         while len(self._frame_timeline_cache) > FRAME_TIMELINE_CACHE_SIZE:
             self._frame_timeline_cache.popitem(last=False)
         return timeline_pts
-
-    def _extract_frame_command(
-        self,
-        video_path: Path,
-        output_path: Path,
-        relative_seconds: float,
-        quality: int,
-        *,
-        decode_start_seconds: float | None = None,
-    ) -> list[str]:
-        if decode_start_seconds is None:
-            preroll_seconds = min(max(10.0, float(self.keyint) * 3.0), relative_seconds)
-            seek_seconds = max(0.0, relative_seconds - preroll_seconds)
-        else:
-            seek_seconds = max(0.0, min(relative_seconds, decode_start_seconds))
-        decode_seconds = relative_seconds - seek_seconds
-        select_filter = f"select=gte(t\\,{decode_seconds:.6f})"
-        command = [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel", "error",
-            "-y",
-            "-ss", f"{seek_seconds:.6f}",
-            "-i", str(video_path),
-            "-map", "0:v:0",
-            "-vf", select_filter,
-            "-frames:v", "1",
-            "-q:v", str(max(1, int(quality))),
-        ]
-        if output_path.suffix.lower() in {".jpg", ".jpeg"}:
-            command.extend(["-pix_fmt", "yuvj420p"])
-        command.append(str(output_path))
-        return command
 
     def _video_duration(self, video_path: Path) -> float | None:
         result = subprocess.run(
@@ -1752,22 +1751,7 @@ class VideoArchiver:
         return float(timeline_pts[-1])
 
     def _frame_timeline_pts(self, frame_pts: list[tuple[int, float]]) -> FrameTimeline:
-        if not frame_pts:
-            return np.array([], dtype=np.float64)
-        segment_base = 0.0
-        segment_first_pts = frame_pts[0][1]
-        previous_pts = segment_first_pts
-        previous_timeline_pts = 0.0
-        timeline_pts: list[float] = []
-        for _, pts in frame_pts:
-            if pts < previous_pts:
-                segment_base = previous_timeline_pts
-                segment_first_pts = pts
-            timeline_pt = segment_base + max(0.0, pts - segment_first_pts)
-            previous_pts = pts
-            previous_timeline_pts = timeline_pt
-            timeline_pts.append(timeline_pt)
-        return np.asarray(timeline_pts, dtype=np.float64)
+        return continuous_timeline(np.array([pts for _, pts in frame_pts], dtype=np.float64))
 
     def repair_recording_timestamps(self, ts_path: Path) -> bool:
         if ts_path.suffix != ".ts" or not ts_path.exists():
@@ -1830,31 +1814,10 @@ class VideoArchiver:
         return True
 
     def _read_frame_pts(self, video_path: Path) -> list[tuple[int, float]]:
-        result = subprocess.run(
-            [
-                "ffprobe",
-                "-v", "error",
-                "-select_streams", "v:0",
-                "-show_entries", "frame=pts_time",
-                "-of", "csv=p=0",
-                str(video_path),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-        if result.returncode != 0:
+        try:
+            return list(enumerate(read_frame_index(video_path).pts.tolist()))
+        except RuntimeError:
             return []
-
-        frame_pts: list[tuple[int, float]] = []
-        for line in result.stdout.decode(errors="replace").splitlines():
-            value = line.strip().rstrip(",")
-            if not value:
-                continue
-            try:
-                frame_pts.append((len(frame_pts), float(value)))
-            except ValueError:
-                continue
-        return frame_pts
 
     def _has_pts_reset(self, frame_pts: list[tuple[int, float]]) -> bool:
         previous_pts: float | None = None
@@ -1895,12 +1858,16 @@ class VideoArchiver:
     def _write_frame(self, frame: _QueuedFrame) -> None:
         day = datetime.fromtimestamp(frame.timestamp).strftime("%Y-%m-%d")
         if self._process is None or self._process.poll() is not None or self._current_day != day:
-            stopped_path = self._stop_process()
-            if stopped_path is not None and stopped_path.stem != day:
-                self.finalize_recording(stopped_path)
-            self.finalize_old_recordings()
-            self._ensure_start_timestamp(day, frame.timestamp)
-            self._start_process(day, frame.timestamp)
+            if self._prepared_day != day:
+                self._stop_process()
+                self.repair_recording_timestamps(self.directory / f"{day}.ts")
+                self._prepared_day = day
+            if time.time() - frame.timestamp > MAX_START_FRAME_AGE_SECONDS:
+                return
+            self._start_process(day)
+            self._prepared_day = None
+            # Yesterday's file can take a while, so the new recording must not wait for it.
+            self._finalize_in_background()
 
         process = self._process
         if process is None or process.stdin is None:
@@ -1918,11 +1885,15 @@ class VideoArchiver:
             self._recorded_frames += 1
             self._last_frame_at = frame.timestamp
 
-    def _start_process(self, day: str, timestamp: float) -> None:
+    def _start_process(self, day: str) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
         output_path = self.directory / f"{day}.ts"
-        self.repair_recording_timestamps(output_path)
         output_file = output_path.open("ab")
+        # FFmpeg counts from when it receives the first frame, so take the time now.
+        timestamp = time.time()
+        if output_path.stat().st_size == 0:
+            self._start_timestamp_path(day).unlink(missing_ok=True)
+        self._ensure_start_timestamp(day, timestamp)
         start_timestamp = self._read_start_timestamp(day)
         if start_timestamp is None:
             start_timestamp = timestamp

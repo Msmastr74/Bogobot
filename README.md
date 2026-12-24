@@ -146,8 +146,9 @@ Bogobot implements several slash commands for stream management and data retriev
  * /accounts: Shows account info, manages capabilities, lists users, and bans/unbans accounts.
 
 Bogobot also writes an append-only monitor archive when observed sort values are available.
-Each chunk starts with a JSON header line, then compact `dt,value;` records where `dt`
-is centiseconds since the previous archived value.
+Each chunk starts with a JSON header line, then compact `dt,value,arrangement;` records where
+`dt` is centiseconds since the previous archived value and `arrangement` has one letter per
+section (`a` = 1, `b` = 2, ...). Older version 1 chunks have `dt,value;` records.
 
 Bogobot can also write a server-local moderation log to SQLite. Audit-log entries are rescanned after reconnects, gateway message/member events are captured when Discord provides them, and bot management actions use the same event database. Sensitive message content is hidden unless the viewer has `modlog.view_sensitive`.
 

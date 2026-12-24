@@ -80,8 +80,9 @@ Account storage:
 - Server-local user account views inherit global user permissions, then server role permissions, then server-local user overrides.
 
 Archive storage:
-- `archive/monitor.bga`, or the file named by `archive.path`, stores compact monitor value chunks.
+- `archive/monitor.bga`, or the file named by `archive.path`, stores compact monitor value chunks. `utils/monitor_archive.py` defines the record format. Version 2 chunks also store the arrangement behind each value; version 1 chunks remain readable.
 - `archive.video.dir` stores visual archive files. The active current-day file is `.ts`; old days are remuxed to `archive.video.final_format`. The active `.ts` uses a small `.start` sidecar for the first frame timestamp; finalized files store that timestamp as `bogobot_start_timestamp` container metadata.
+- `archive/video/YYYY-MM-DD.align` stores the offsets between a finalized video's own clock and `monitor.bga`. See "Visual archive alignment" below.
 
 Modlog storage:
 - `modlog.sqlite3`, or the file named by `modlog.database_path`, stores moderation-log events in SQLite.
@@ -142,6 +143,10 @@ await write_example(
 ```
 
 Only state-changing actions should write modlog events. Read-only panels and status commands should not.
+
+Visual archive alignment (`utils/video_alignment.py`) corrects for the stream delay and for recordings that started late. It counts the green bars in one keyframe every five minutes, plus about a minute of consecutive frames every hour, and finds the offsets at which those counts agree with `monitor.bga`. Another run is taken after every pause. Offsets can jump during a day, so each file can have several segments. Older files can be missing the time spent offline, so parts that match nothing nearby are searched for over the whole day. Parts that still have no reliable match use the nearest matched offset, and can be wrong. Video files are never changed. The requested part of the current day is aligned on demand. Because files are split at midnight by their own clock, `/archive retrieve` and `/archive scan` choose files by aligned time and can use a neighboring day's file.
+
+On startup and after each midnight, the bot aligns every finished day that has no `.align` yet, newest first, in a separate low-priority process. The files are the index: delete one to have that day aligned again. An interrupted run continues with the remaining days next time.
 
 Visual archive scanning is exposed through `/archive scan`. It accepts an image attachment plus optional absolute `start` and `end` timestamps and a relative `window` duration. `start` and `end` accept `now`, epoch seconds, epoch milliseconds, `<t:...>`, or `<t:...:*>`; they intentionally do not accept local date/time strings. `window` accepts durations such as `30s`, `15min`, `12h`, or `1day`, and scans are capped at 24 hours. When neither `start` nor `end` is provided, the command scans the latest `window` ending at `now`; when only one side is provided, the other side is derived from `window`. The scan can cross archive day files, edits a Components v2 progress view with a progress bar while running, and returns the closest matching archive timestamp as both raw epoch seconds and a Discord timestamp, plus the matched archive frame image. To avoid overlapping expensive video scans, the command rejects while a scan is running and for 30 seconds after the previous scan finishes.
 
