@@ -4,18 +4,21 @@ A video file's own clock is wrong by the stream delay and by any delay when the
 recording started, and that error can jump during a day. The bars in a frame show
 how many sections were correct, so the frames of a day form a sequence of counts that
 can be matched against the counts in the monitor archive. Keyframes cover the whole day
-cheaply, and short runs of consecutive frames make each offset unambiguous.
+cheaply, and short runs of consecutive frames make each offset unambiguous. A recording that
+kept stalling loses time at each stall, so its offset changes too often for that. Days with
+a poor match are therefore read a second time with many more runs.
 
 Offsets are seconds to add to a video label to get the monitor archive time. Results
 are stored in a `YYYY-MM-DD.align` sidecar; video files are never modified.
 
-The bot runs this module by itself for every finished day without a sidecar. To run it by
-hand, which only prints unless `--write` is given:
+The bot runs this module by itself for every finished day without a sidecar, and for poorly
+matched days whose sidecar is from before the second pass was added. To run it by hand, which only prints unless `--write` is given:
 
     python -m utils.video_alignment archive/video archive/monitor.bga [--day DAY] [--write]
 """
 
 import argparse
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from dataclasses import dataclass, replace
@@ -35,7 +38,11 @@ from utils.monitor_archive import read_ticks
 
 # First line of a sidecar. Each other line is one segment: start, end, offset ("-" if
 # unmatched), agreement and frames.
-ALIGNMENT_HEADER = "align 1"
+ALIGNMENT_HEADER = "align 2"
+# Written before poorly matched days were read a second time.
+SINGLE_PASS_ALIGNMENT_HEADER = "align 1"
+# Days with a smaller share matched are read a second time.
+MIN_MATCHED_SHARE = 0.8
 MIN_OFFSET_SECONDS = -60.0
 MAX_OFFSET_SECONDS = 600.0
 OFFSET_STEP_SECONDS = 0.25
@@ -64,7 +71,7 @@ FREQUENCY_PRIOR_FRAMES = 20.0
 # Single keyframes cover the day, and runs of consecutive frames pin down each offset.
 KEYFRAME_INTERVAL_SECONDS = 5 * 60.0 - 30
 RUN_INTERVAL_SECONDS = 60 * 60.0 - 30
-LIVE_RUN_INTERVAL_SECONDS = 5 * 60.0 - 30
+DENSE_RUN_INTERVAL_SECONDS = 5 * 60.0 - 30
 MAX_RUN_FRAMES = 90
 # The stream delay can change while the stream or the bot is offline, so a run is also
 # taken after every pause this long. Smaller clock steps are left to the matching.
@@ -76,6 +83,8 @@ BARS_LEFT = 24 / 640
 BARS_WIDTH = 470 / 640
 BARS_ROW = 262 / 360
 BARS_ROW_HEIGHT = 2
+# Frames converted at a time, to keep memory use low.
+COUNT_CHUNK_FRAMES = 1000
 
 FloatArray = NDArray[np.float64]
 IntArray = NDArray[np.int64]
@@ -95,6 +104,23 @@ class AlignmentSegment:
 @dataclass(frozen=True)
 class VideoAlignment:
     segments: tuple[AlignmentSegment, ...]
+    # False if a poor match was never followed by a second, denser pass.
+    complete: bool = True
+
+    @property
+    def matched_share(self) -> float:
+        """Return the share of the sampled time that has an offset."""
+        total = sum(segment.end - segment.start for segment in self.segments)
+        matched = sum(
+            segment.end - segment.start
+            for segment in self.segments
+            if segment.offset is not None
+        )
+        return matched / total if total > 0 else float(self.matched)
+
+    @property
+    def needs_second_pass(self) -> bool:
+        return not self.complete and self.matched_share < MIN_MATCHED_SHARE
 
     @property
     def matched(self) -> bool:
@@ -128,7 +154,7 @@ def alignment_path(directory: Path, day: str) -> Path:
 def load_alignment(path: Path) -> VideoAlignment | None:
     try:
         header, *lines = path.read_text(encoding="ascii").splitlines()
-        if header != ALIGNMENT_HEADER:
+        if header not in (ALIGNMENT_HEADER, SINGLE_PASS_ALIGNMENT_HEADER):
             return None
         segments: list[AlignmentSegment] = []
         for line in lines:
@@ -140,7 +166,7 @@ def load_alignment(path: Path) -> VideoAlignment | None:
                 agreement=float(agreement),
                 frames=int(frames),
             ))
-        return VideoAlignment(tuple(segments))
+        return VideoAlignment(tuple(segments), complete=header == ALIGNMENT_HEADER)
     except (OSError, ValueError):
         return None
 
@@ -244,7 +270,7 @@ def _select_packets(
     keyframe_interval, run_interval = (
         (KEYFRAME_INTERVAL_SECONDS, RUN_INTERVAL_SECONDS)
         if interval is None else
-        (0.0, LIVE_RUN_INTERVAL_SECONDS)
+        (0.0, DENSE_RUN_INTERVAL_SECONDS)
     )
     starts = np.flatnonzero(index.keyframes)
     gaps = np.flatnonzero((np.diff(timeline) > GAP_SECONDS) | (np.diff(index.pts) < -GAP_SECONDS)) + 1
@@ -289,7 +315,8 @@ def read_sampled_counts(
 ) -> tuple[FloatArray, IntArray]:
     """Return times since the first frame, and green bar counts, for the sampled frames.
 
-    `interval` limits sampling to a part of the file, in seconds since the first frame.
+    `interval` limits sampling to a part of the file, in seconds since the first frame, and
+    samples that part more densely.
     Only the selected packets reach the decoder, so nothing else is decoded.
     """
     index = read_frame_index(video_path)
@@ -346,7 +373,7 @@ def read_sampled_counts(
     ):
         assert selector.stdout is not None and decoder.stdout is not None
         selector.stdout.close()
-        # At most a few thousand rows of pixels, because the packets were selected.
+        # At most about 50 MB of pixels, because the packets were selected.
         data = decoder.stdout.read()
         decoder.wait()
         selector.wait()
@@ -367,12 +394,11 @@ def read_sampled_counts(
     ):
         raise RuntimeError(f"Could not read the frames of {video_path}")
 
-    rows = (
-        np.frombuffer(data, dtype=np.uint8)
-        .reshape(len(frame_pts), BARS_ROW_HEIGHT, crop_width, 3)
-        .mean(axis=1)
-    )
-    differences = (rows[:, :, 1] - rows[:, :, 0]) @ bar_weights
+    pixels = np.frombuffer(data, dtype=np.uint8).reshape(len(frame_pts), BARS_ROW_HEIGHT, crop_width, 3)
+    differences = np.empty((len(frame_pts), SECTION_COUNT), dtype=np.float64)
+    for first in range(0, len(frame_pts), COUNT_CHUNK_FRAMES):
+        rows = pixels[first:first + COUNT_CHUNK_FRAMES].mean(axis=1)
+        differences[first:first + COUNT_CHUNK_FRAMES] = (rows[:, :, 1] - rows[:, :, 0]) @ bar_weights
     readable = np.all(np.abs(differences) > MIN_CHANNEL_DIFFERENCE, axis=1)
     counts = np.where(readable, np.count_nonzero(differences > 0, axis=1), -1).tolist()
 
@@ -444,10 +470,12 @@ def align_counts(
     tick_values: IntArray,
     *,
     wide: bool = True,
+    known_offsets: Sequence[float] = (),
 ) -> VideoAlignment:
     """Find the offset of each part of a recording. `labels` are absolute times.
 
     With `wide`, parts that match nothing nearby are searched for over the whole day.
+    `known_offsets` are also tried, together with the offsets around them.
     """
     if not len(labels):
         return VideoAlignment(())
@@ -478,6 +506,16 @@ def align_counts(
         MAX_OFFSET_SECONDS + OFFSET_STEP_SECONDS / 2,
         OFFSET_STEP_SECONDS,
     )
+    if known_offsets:
+        # Rounded to the same steps, so that no two offsets are almost equal.
+        around = np.arange(-WIDE_MARGIN_SECONDS, WIDE_MARGIN_SECONDS, OFFSET_STEP_SECONDS)
+        offsets = np.unique(np.concatenate([
+            offsets,
+            *(
+                round(offset / OFFSET_STEP_SECONDS) * OFFSET_STEP_SECONDS + around
+                for offset in known_offsets
+            ),
+        ]))
     segments = _find_segments(labels, counts, match_evidence, tick_times, tick_values, offsets)
     relative = labels - labels[0]
     unmatched = np.zeros(len(labels), dtype=np.bool_)
@@ -525,35 +563,46 @@ def _find_segments(
         evidence[shown < 0] = 0.0
         return np.append(evidence, 0.0)
 
-    # Viterbi search for the best offset path.
+    # Viterbi search for the best offset path. For each frame and offset it keeps only how the
+    # offset was reached, in one byte, as a whole day has tens of millions of these.
+    stayed, moved_up, moved_down, jumped = range(4)
     state_count = len(offsets) + 1
     unmatched = state_count - 1
-    previous_states = np.empty((len(labels), state_count), dtype=np.int32)
-    states = np.arange(state_count, dtype=np.int32)
+    moves = np.empty((len(labels), state_count), dtype=np.uint8)
+    jump_sources = np.zeros(len(labels), dtype=np.int64)
     score = evidence_at(0)
     for index in range(1, len(labels)):
         best_state = int(score.argmax())
         best = score.copy()
-        source = states.copy()
+        move = np.full(state_count, stayed, dtype=np.uint8)
         drift_up = np.full(state_count, -np.inf)
         drift_up[1:unmatched] = score[:unmatched - 1] - DRIFT_PENALTY
         drift_down = np.full(state_count, -np.inf)
         drift_down[:unmatched - 1] = score[1:unmatched] - DRIFT_PENALTY
-        for candidate, candidate_source in (
-            (drift_up, states - 1),
-            (drift_down, states + 1),
-            (np.full(state_count, score[best_state] - JUMP_PENALTY), np.full(state_count, best_state)),
+        for candidate, candidate_move in (
+            (drift_up, moved_up),
+            (drift_down, moved_down),
+            (np.full(state_count, score[best_state] - JUMP_PENALTY), jumped),
         ):
             better = candidate > best
             best[better] = candidate[better]
-            source[better] = candidate_source[better]
-        previous_states[index] = source
+            move[better] = candidate_move
+        moves[index] = move
+        jump_sources[index] = best_state
         score = best + evidence_at(index)
 
     path = np.empty(len(labels), dtype=np.int64)
     path[-1] = int(score.argmax())
     for index in range(len(labels) - 1, 0, -1):
-        path[index - 1] = previous_states[index, path[index]]
+        state = int(path[index])
+        move = int(moves[index, state])
+        if move == jumped:
+            state = int(jump_sources[index])
+        elif move == moved_up:
+            state -= 1
+        elif move == moved_down:
+            state += 1
+        path[index - 1] = state
 
     bounds = [0]
     for index in range(1, len(path)):
@@ -608,17 +657,60 @@ def align_video(
     height: int = 360,
     interval: tuple[float, float] | None = None,
 ) -> VideoAlignment:
-    """Align a video file, or only an interval of it, in seconds since its first frame."""
+    """Align a video file, or only an interval of it, in seconds since its first frame.
+
+    A whole file with a poor match is read again with many more runs.
+    """
+    alignment = _align_samples(video_path, start_timestamp, monitor_path, width, height, interval)
+    if interval is not None or alignment.matched_share >= MIN_MATCHED_SHARE:
+        return alignment
+    # Searching the whole day again would take too much memory with this many frames, so
+    # distant offsets are only taken from the first pass.
+    second = _align_samples(
+        video_path,
+        start_timestamp,
+        monitor_path,
+        width,
+        height,
+        (-math.inf, math.inf),
+        known_offsets=[
+            segment.offset
+            for segment in alignment.segments
+            if segment.offset is not None
+            and not MIN_OFFSET_SECONDS <= segment.offset <= MAX_OFFSET_SECONDS
+        ],
+    )
+    return second if second.matched_share > alignment.matched_share else alignment
+
+
+def _align_samples(
+    video_path: Path,
+    start_timestamp: float,
+    monitor_path: Path,
+    width: int,
+    height: int,
+    interval: tuple[float, float] | None,
+    known_offsets: Sequence[float] = (),
+) -> VideoAlignment:
+    """Sample a video file once and align the samples."""
     pts, counts = read_sampled_counts(video_path, width, height, interval)
     if not len(pts):
         return VideoAlignment(())
     labels = start_timestamp + pts
+    distant = interval is None or bool(known_offsets)
     tick_times, tick_values = read_ticks(
         monitor_path,
-        float(labels[0]) + (WIDE_MIN_OFFSET_SECONDS if interval is None else MIN_OFFSET_SECONDS) - 10,
-        float(labels[-1]) + (WIDE_MAX_OFFSET_SECONDS if interval is None else MAX_OFFSET_SECONDS) + 10,
+        float(labels[0]) + (WIDE_MIN_OFFSET_SECONDS if distant else MIN_OFFSET_SECONDS) - 10,
+        float(labels[-1]) + (WIDE_MAX_OFFSET_SECONDS if distant else MAX_OFFSET_SECONDS) + 10,
     )
-    alignment = align_counts(labels, counts, tick_times, tick_values, wide=interval is None)
+    alignment = align_counts(
+        labels,
+        counts,
+        tick_times,
+        tick_values,
+        wide=interval is None,
+        known_offsets=known_offsets,
+    )
     # Segment times must count from the first frame, even if that one was unreadable.
     return VideoAlignment(tuple(
         replace(
@@ -666,8 +758,10 @@ def main() -> None:
 
     def align(day: str) -> str | None:
         output_path = alignment_path(args.directory, day)
-        if output_path.exists() and not args.force:
-            return None
+        if not args.force and output_path.exists():
+            saved = load_alignment(output_path)
+            if saved is None or not saved.needs_second_pass:
+                return None
         start_timestamp = archiver.start_timestamp_for_day(day)
         if start_timestamp is None:
             return f"{day}: no start time"

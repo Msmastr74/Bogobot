@@ -1480,7 +1480,7 @@ class VideoArchiver:
         self._finalize_thread.start()
 
     def _align_unprocessed_days(self) -> None:
-        """Align every finished day that has no saved result yet.
+        """Align every finished day without a saved result, and redo poor ones from old versions.
 
         This runs in its own process so that it cannot slow down the bot. Results are saved
         day by day, so an interrupted run continues where it stopped.
